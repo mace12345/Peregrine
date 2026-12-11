@@ -2337,11 +2337,11 @@ def _MLIPHelper_UpdateMolObj(molObj: "Molecule", results_dict: dict) -> "Molecul
     molObj.wallclock_time_sec = results_dict["time_taken_s"]
     molObj.RAM_used = results_dict["maximum_ram_used_mb"]
     for idx, atomObj in enumerate(molObj.AtomsList):
-        atomObj.Coordinates = np.array(results_dict["positions_A"][idx])
+        atomObj.Coordinates = np.round(np.array(results_dict["positions_A"][idx]), decimals=10)
         if "forces_eV_per_A" in results_dict:
-            atomObj.Gradient = (np.array(results_dict["forces_eV_per_A"][idx]) * -1) / Eh_to_eV
-        if "MLIP_atomic_energies" in results_dict:
-            atomObj.AtomicMLIPEnergy = results_dict["MLIP_atomic_energies_eV"][idx] / Eh_to_eV
+            atomObj.Gradient = np.round((np.array(results_dict["forces_eV_per_A"][idx]) * -1) / Eh_to_eV, decimals=10)
+        if "MLIP_atomic_energies_eV" in results_dict:
+            atomObj.AtomicMLIPEnergy = np.round(results_dict["MLIP_atomic_energies_eV"][idx] / Eh_to_eV, decimals=10)
 
 # ---------------------------------------------------------------------------
 # MLIP workers: each runs in its own python env via subprocess.
@@ -2796,6 +2796,39 @@ class Molecule:
                 )
 
     # === Get Molecule properties ===
+
+    def PrintAllMoleculeProperties(self, return_str: bool = False) -> str:
+        out_str = f"""=== peregrine.molecule Object Properties ===
+
+== Molecule Properties ==
+Identifier = {self.Identifier!r}
+Formal Charge = {self.GetFormalCharge()!r}
+Multiplitcity = {self.GetMultiplicity()!r}
+Electronic Energy = {self.electronic_energy!r} Eh
+Gibbs Free Energy = {self.gibbs_free_energy!r} Eh
+Enthalpy = {self.enthalpy!r} Eh
+Entropy = {self.entropy!r} Eh
+Calculation Method = {self.calculation_method!r}
+Basis Set = {self.basisset!r}
+Wall Clock Time = {self.wallclock_time_sec!r} seconds
+Maximum RAM Used = {self.RAM_used!r} MB
+Number of Basis Functions = {self.num_prim_basis_functions!r}
+== END ==
+
+== Atomic Coordinates (Angtrom) ==
+{self.WriteXYZBlock()}== END ==
+
+== Atomic Properties ==
+"""
+        for atomObj in self.AtomsList:
+            out_str += f"{atomObj.AtomicSymbol}, MLIP Energy = {atomObj.AtomicMLIPEnergy} Eh\n"
+        out_str += "== END ==\n\n== Atomic Force Gradients (Eh/Angstrom) ==\n"
+        for atomObj in self.AtomsList:
+            out_str += f"{atomObj.AtomicSymbol} {float(atomObj.Gradient[0])} {float(atomObj.Gradient[1])} {float(atomObj.Gradient[2])}\n"
+        out_str += "== END ==\n\n=== END ==="
+        print(out_str)
+        if return_str == True:
+            return out_str
 
     def GetFormalCharge(self) -> int:
         self.FormalCharge = 0
@@ -7482,7 +7515,7 @@ $end"""
         cpu_or_gpu: str = "cpu",
         fmax: float = 0.05,   # eV/Å
         max_steps: int = 300,
-    ) -> dict:
+    ):
         # TODO: save results to molecule object
         model = Path(sevennet_model_path).expanduser() / sevennet_model
         if not model.is_file():
@@ -7500,7 +7533,7 @@ $end"""
         cpu_or_gpu: str = "cpu",
         fmax: float = 0.05,   # eV/Å
         max_steps: int = 300,
-    ) -> dict:
+    ):
         """Optimise with UMA (fairchem) in a separate env.
 
         uma_model_path given: load the checkpoint file uma_model_path/uma_model
@@ -7530,7 +7563,7 @@ $end"""
         cpu_or_gpu: str = "cpu",
         fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
-    ) -> dict:
+    ):
         # TODO: save results to molecule object
         model = Path(orbmol_model_path).expanduser() / orbmol_model
         if not model.is_file():
@@ -7550,7 +7583,7 @@ $end"""
         cpu_or_gpu: str = "cpu",
         fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
-    ) -> dict:
+    ):
         model = Path(pet_model_path).expanduser() / pet_model
         if not model.is_file():
             raise FileNotFoundError(f"PET checkpoint not found: {model}")
@@ -7567,7 +7600,7 @@ $end"""
         cpu_or_gpu: str = "cpu",
         fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
-    ) -> dict:
+    ):
         model = Path(mace_model_path).expanduser() / mace_model
         if not model.is_file():
             raise FileNotFoundError(f"PET checkpoint not found: {model}")
