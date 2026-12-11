@@ -17,6 +17,8 @@ import time
 import tempfile
 import shutil
 from itertools import combinations
+from io import BytesIO
+from PIL import Image
 
 import numpy as np
 from scipy.spatial import ConvexHull
@@ -32,6 +34,8 @@ import rdkit
 from rdkit import rdBase
 from rdkit.Chem import rdFingerprintGenerator
 from rdkit import DataStructs
+from rdkit.Chem import Draw
+from rdkit.Chem.Draw import rdMolDraw2D
 
 from openbabel import pybel
 from openbabel import openbabel as ob
@@ -2297,7 +2301,9 @@ def _MLIPHelper_Python(env_path) -> Path:
     raise FileNotFoundError(f"No python interpreter found in env: {p}")
 
 
-def _MLIPHelper_RunWorker(name: str, env_path, script: str, payload: dict, timeout=None) -> dict:
+def _MLIPHelper_RunWorker(
+    name: str, env_path, script: str, payload: dict, timeout=None
+) -> dict:
     env = {k: v for k, v in os.environ.items() if k not in _MLIP_ENV_DROP}
     env["MPLBACKEND"] = "Agg"
     env["PYTHONNOUSERSITE"] = "1"
@@ -2310,24 +2316,33 @@ def _MLIPHelper_RunWorker(name: str, env_path, script: str, payload: dict, timeo
         timeout=timeout,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"{name} worker failed (exit {proc.returncode}):\n{proc.stderr}")
+        raise RuntimeError(
+            f"{name} worker failed (exit {proc.returncode}):\n{proc.stderr}"
+        )
     for line in reversed(proc.stdout.splitlines()):
         if line.startswith("PEREGRINE_RESULT="):
             return json.loads(line.split("=", 1)[1])
-    raise RuntimeError(f"{name} worker returned no result.\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+    raise RuntimeError(
+        f"{name} worker returned no result.\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
 
 
-def _MLIPHelper_BuildPayload(molObj: "Molecule", fmax: float, max_steps: int, model: str) -> dict:
+def _MLIPHelper_BuildPayload(
+    molObj: "Molecule", fmax: float, max_steps: int, model: str, optimise_geometry: bool,
+) -> dict:
     molObj.GetFormalCharge()
     molObj.GetMultiplicity()
     return {
         "symbols": [atom.AtomicSymbol for atom in molObj.AtomsList],
-        "positions": [[float(x) for x in atom.Coordinates] for atom in molObj.AtomsList],
+        "positions": [
+            [float(x) for x in atom.Coordinates] for atom in molObj.AtomsList
+        ],
         "charge": int(molObj.FormalCharge),
         "multiplicity": int(molObj.Multiplicity),
         "fmax": float(fmax),
         "max_steps": int(max_steps),
         "mlip_model": model,
+        "optimise_geometry": optimise_geometry,
     }
 
 
@@ -2337,11 +2352,19 @@ def _MLIPHelper_UpdateMolObj(molObj: "Molecule", results_dict: dict) -> "Molecul
     molObj.wallclock_time_sec = results_dict["time_taken_s"]
     molObj.RAM_used = results_dict["maximum_ram_used_mb"]
     for idx, atomObj in enumerate(molObj.AtomsList):
-        atomObj.Coordinates = np.round(np.array(results_dict["positions_A"][idx]), decimals=10)
+        atomObj.Coordinates = np.round(
+            np.array(results_dict["positions_A"][idx]), decimals=10
+        )
         if "forces_eV_per_A" in results_dict:
-            atomObj.Gradient = np.round((np.array(results_dict["forces_eV_per_A"][idx]) * -1) / Eh_to_eV, decimals=10)
+            atomObj.Gradient = np.round(
+                (np.array(results_dict["forces_eV_per_A"][idx]) * -1) / Eh_to_eV,
+                decimals=10,
+            )
         if "MLIP_atomic_energies_eV" in results_dict:
-            atomObj.AtomicMLIPEnergy = np.round(results_dict["MLIP_atomic_energies_eV"][idx] / Eh_to_eV, decimals=10)
+            atomObj.AtomicMLIPEnergy = np.round(
+                results_dict["MLIP_atomic_energies_eV"][idx] / Eh_to_eV, decimals=10
+            )
+
 
 # ---------------------------------------------------------------------------
 # MLIP workers: each runs in its own python env via subprocess.
@@ -2351,7 +2374,7 @@ def _MLIPHelper_UpdateMolObj(molObj: "Molecule", results_dict: dict) -> "Molecul
 
 
 _MLIP_WORKER_HEAD = """
-import time
+import time # 1
 start = time.time()
 import json, sys
 import numpy as np
@@ -2360,7 +2383,7 @@ from ase.optimize import BFGS
 import ase
 import platform
 import resource
-def get_max_rss_mb():
+def get_max_rss_mb(): # 10
     raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if platform.system() == 'Darwin':
         return raw / (1024 * 1024)
@@ -2374,20 +2397,27 @@ atoms.info["spin_multiplicity"] = inp['multiplicity']
 
 
 _MLIP_WORKER_TAIL = """
-initial_energy = float(atoms.get_potential_energy())
-opt = BFGS(atoms, logfile=None)
-converged = opt.run(fmax=inp['fmax'], steps=inp['max_steps'])
-forces = atoms.get_forces()
+if inp['optimise_geometry']: # 22
+    initial_energy = float(atoms.get_potential_energy())
+    opt = BFGS(atoms, logfile=None)
+    converged = opt.run(fmax=inp['fmax'], steps=inp['max_steps'])
+    number_of_steps = int(opt.get_number_of_steps())
+else:
+    initial_energy = None
+    converged = None
+    number_of_steps = None
+_ = atoms.get_potential_energy()
+forces = atoms.get_forces() # 30
 end = time.time()
 result = {
     'converged': bool(converged),
-    'steps': int(opt.get_number_of_steps()),
+    'steps': number_of_steps,
     'initial_energy_eV': initial_energy,
     'final_energy_eV': float(atoms.get_potential_energy()),
     'max_force_eV_per_A': float(np.linalg.norm(forces, axis=1).max()),
     'positions_A': atoms.get_positions().tolist(),
     'forces_eV_per_A': forces.tolist(),
-    'mlip_model': inp['mlip_model'],
+    'mlip_model': inp['mlip_model'], # 40
     'maximum_ram_used_mb': int(get_max_rss_mb()),
     'time_taken_s': round(end - start, 1),
 }
@@ -2400,7 +2430,7 @@ print('PEREGRINE_RESULT=' + json.dumps(result, allow_nan=False))
 
 
 _SEVENNET_WORKER = _MLIP_WORKER_HEAD + """
-from sevenn.calculator import SevenNetCalculator
+from sevenn.calculator import SevenNetCalculator # 20
 atoms.calc = SevenNetCalculator(inp['model'], device=inp['device'])
 """ + _MLIP_WORKER_TAIL
 
@@ -2454,6 +2484,7 @@ atoms.calc = MACECalculator(
 
 
 _MLIP_ENV_DROP = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "MPLBACKEND")
+
 
 class Molecule:
     def __init__(
@@ -2821,7 +2852,9 @@ Number of Basis Functions = {self.num_prim_basis_functions!r}
 == Atomic Properties ==
 """
         for atomObj in self.AtomsList:
-            out_str += f"{atomObj.AtomicSymbol}, MLIP Energy = {atomObj.AtomicMLIPEnergy} Eh\n"
+            out_str += (
+                f"{atomObj.AtomicSymbol}, MLIP Energy = {atomObj.AtomicMLIPEnergy} Eh, Formal Charge = {atomObj.FormalCharge}, Multiplicity = {atomObj.Multiplicity}\n"
+            )
         out_str += "== END ==\n\n== Atomic Force Gradients (Eh/Angstrom) ==\n"
         for atomObj in self.AtomsList:
             out_str += f"{atomObj.AtomicSymbol} {float(atomObj.Gradient[0])} {float(atomObj.Gradient[1])} {float(atomObj.Gradient[2])}\n"
@@ -2829,6 +2862,24 @@ Number of Basis Functions = {self.num_prim_basis_functions!r}
         print(out_str)
         if return_str == True:
             return out_str
+
+    def DrawMolecule(
+        self, show_atom_indices: bool = True, save_image_path: str | None = None
+    ):
+        rdkitMolObj = self.MoleculeToRDKitMol()
+
+        drawer = rdMolDraw2D.MolDraw2DCairo(350, 350)
+        drawer.drawOptions().addAtomIndices = show_atom_indices
+        drawer.DrawMolecule(rdkitMolObj)
+        drawer.FinishDrawing()
+
+        png_bytes = drawer.GetDrawingText()
+        img = Image.open(BytesIO(png_bytes))
+
+        if save_image_path is not None:
+            img.save(f"{save_image_path}/{self.Identifier}.png")
+
+        return img
 
     def GetFormalCharge(self) -> int:
         self.FormalCharge = 0
@@ -3156,6 +3207,45 @@ Number of Basis Functions = {self.num_prim_basis_functions!r}
                         ]
                     )
         return torsions
+
+    def GetBondLength(
+        self,
+        AtomLabels: list[str] | None = None,
+        AtomIndices: list[int] | None = None,
+        AtomObjects: list[Atom] | None = None,
+    ) -> float:
+        # Determine atom indices
+        if AtomIndices is not None:
+            if len(AtomIndices) != 2:
+                raise ValueError("AtomIndexs must contain exactly 2 indices")
+            atomIdx1, atomIdx2 = AtomIndices
+            if not all(0 <= idx < self.NumberOfAtoms for idx in AtomIndices):
+                raise IndexError("Atom indices out of bounds")
+        elif AtomLabels is not None:
+            if len(AtomLabels) != 2:
+                raise ValueError("AtomLabels must contain exactly 2 labels")
+            if not all(label in self.AtomsDict for label in AtomLabels):
+                raise ValueError("One or more atom labels not found in molecule")
+            atomIdx1 = self.AtomsDict[AtomLabels[0]][0]
+            atomIdx2 = self.AtomsDict[AtomLabels[1]][0]
+        elif AtomObjects is not None:
+            if len(AtomObjects) != 2:
+                raise ValueError("AtomObjects must contain exactly 2 objects")
+            try:
+                atomIdx1 = self.AtomsDict[AtomObjects[0].Label][0]
+                atomIdx2 = self.AtomsDict[AtomObjects[1].Label][0]
+            except KeyError as e:
+                raise ValueError(f"Atom object not found in molecule: {e}")
+        else:
+            raise ValueError(
+                "GetBondLength requires AtomLabels, AtomIndexs, or AtomObjects"
+            )
+        return float(
+            np.linalg.norm(
+                self.AtomsList[atomIdx1].Coordinates
+                - self.AtomsList[atomIdx2].Coordinates
+            )
+        )
 
     def GetBondAngle(
         self,
@@ -7513,16 +7603,18 @@ $end"""
         sevennet_model_path: str,
         sevennet_model: str = "checkpoint_7net_nano_4.5.pth",
         cpu_or_gpu: str = "cpu",
-        fmax: float = 0.05,   # eV/Å
+        optimise_geometry: bool = True,
+        fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
     ):
-        # TODO: save results to molecule object
         model = Path(sevennet_model_path).expanduser() / sevennet_model
         if not model.is_file():
             raise FileNotFoundError(f"SevenNet checkpoint not found: {model}")
-        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, sevennet_model)
+        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, sevennet_model, optimise_geometry)
         payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
-        results_dict = _MLIPHelper_RunWorker("SevenNet", sevennet_env_path, _SEVENNET_WORKER, payload)
+        results_dict = _MLIPHelper_RunWorker(
+            "SevenNet", sevennet_env_path, _SEVENNET_WORKER, payload
+        )
         self = _MLIPHelper_UpdateMolObj(self, results_dict)
 
     def OptimiseGeometry_UMA_bin(
@@ -7531,7 +7623,8 @@ $end"""
         uma_model_path: str | None = None,
         uma_model: str = "uma-s-1p2p1",
         cpu_or_gpu: str = "cpu",
-        fmax: float = 0.05,   # eV/Å
+        optimise_geometry: bool = True,
+        fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
     ):
         """Optimise with UMA (fairchem) in a separate env.
@@ -7540,8 +7633,7 @@ $end"""
         (".pt" is added if missing). Otherwise uma_model is a registered fairchem
         model name, downloaded from Hugging Face by fairchem.
         """
-        # TODO: save results to molecule object
-        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, uma_model)
+        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, uma_model, optimise_geometry)
         if uma_model_path is not None:
             model = Path(uma_model_path).expanduser() / uma_model
             if not model.is_file() and model.suffix != ".pt":
@@ -7561,18 +7653,22 @@ $end"""
         orbmol_model_path: str,
         orbmol_model: str = "orb-v3-conservative-omol-20250820.ckpt",
         cpu_or_gpu: str = "cpu",
+        optimise_geometry: bool = True,
         fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
     ):
-        # TODO: save results to molecule object
         model = Path(orbmol_model_path).expanduser() / orbmol_model
         if not model.is_file():
             raise FileNotFoundError(f"OrbMol checkpoint not found: {model}")
         if model.suffix == ".safetensors":
-            raise ValueError("Convert the safetensors weights to a PyTorch .ckpt first.")
-        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, orbmol_model)
+            raise ValueError(
+                "Convert the safetensors weights to a PyTorch .ckpt first."
+            )
+        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, orbmol_model, optimise_geometry)
         payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
-        results_dict = _MLIPHelper_RunWorker("OrbMol", orbmol_env_path, _ORBMOL_WORKER, payload)
+        results_dict = _MLIPHelper_RunWorker(
+            "OrbMol", orbmol_env_path, _ORBMOL_WORKER, payload
+        )
         self = _MLIPHelper_UpdateMolObj(self, results_dict)
 
     def OptimiseGeometry_PET_bin(
@@ -7581,13 +7677,14 @@ $end"""
         pet_model_path: str,
         pet_model: str = "pet-omol-s-v1.0.0.ckpt",
         cpu_or_gpu: str = "cpu",
+        optimise_geometry: bool = True,
         fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
     ):
         model = Path(pet_model_path).expanduser() / pet_model
         if not model.is_file():
             raise FileNotFoundError(f"PET checkpoint not found: {model}")
-        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, pet_model)
+        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, pet_model, optimise_geometry)
         payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
         results_dict = _MLIPHelper_RunWorker("PET", pet_env_path, _PET_WORKER, payload)
         self = _MLIPHelper_UpdateMolObj(self, results_dict)
@@ -7598,15 +7695,18 @@ $end"""
         mace_model_path: str,
         mace_model: str = "mace-omol-0-extra-large-4M.model",
         cpu_or_gpu: str = "cpu",
+        optimise_geometry: bool = True,
         fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
     ):
         model = Path(mace_model_path).expanduser() / mace_model
         if not model.is_file():
             raise FileNotFoundError(f"PET checkpoint not found: {model}")
-        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, mace_model)
+        payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, mace_model, optimise_geometry)
         payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
-        results_dict = _MLIPHelper_RunWorker("MACE", mace_env_path, _MACE_WORKER, payload)
+        results_dict = _MLIPHelper_RunWorker(
+            "MACE", mace_env_path, _MACE_WORKER, payload
+        )
         self = _MLIPHelper_UpdateMolObj(self, results_dict)
 
     def CalculateBondLengthPES(
@@ -7652,6 +7752,8 @@ $end"""
             )
 
         PES_BondLengths = sorted(PES_BondLengths)
+        if PES_BondLengths[0] == 0.0:
+            del PES_BondLengths[0]
 
         molObj_list = []
         new_molObj = deepcopy(self)
