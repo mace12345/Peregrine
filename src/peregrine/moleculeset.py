@@ -38,6 +38,8 @@ from dscribe.descriptors import SOAP
 
 from peregrine.molecule import _GeneralHelper_MinutesToHHMMSS
 
+Eh_to_eV = 27.211407953
+
 
 def _GeneralHelper_CalculateRAM(
     package: str,
@@ -295,13 +297,13 @@ def _MLIPHelper_BuildPayload(
             ],
             "charge": int(molObj.GetFormalCharge()),
             "multiplicity": int(molObj.GetMultiplicity()),
-            "fmax": float(fmax),
-            "max_steps": int(max_steps),
-            "mlip_model": model,
         }
         for molObj in molObjs.MoleculesDict.values()
     } | {
         "optimise_geometry": optimise_geometry,
+        "mlip_model": model,
+        "fmax": float(fmax),
+        "max_steps": int(max_steps),
     }
 
 
@@ -357,6 +359,31 @@ del atoms
         """print('PEREGRINE_RESULT=' + json.dumps(main_results, allow_nan=False))"""
     )
     return _MLIP_WORKER
+
+
+def _MLIPHelper_UpdateMolObjs(
+    molObjs: "MoleculeSet", main_results_dict: dict
+) -> "MoleculeSet":
+    for molObj in molObjs.MoleculesDict.values():
+        results_dict = main_results_dict[molObj.Identifier]
+        molObj.electronic_energy = results_dict["final_energy_eV"] / Eh_to_eV
+        # molObj.calculation_method = results_dict["mlip_model"]
+        molObj.wallclock_time_sec = results_dict["time_taken_s"]
+        molObj.RAM_used = results_dict["maximum_ram_used_mb"]
+        for idx, atomObj in enumerate(molObj.AtomsList):
+            atomObj.Coordinates = np.round(
+                np.array(results_dict["positions_A"][idx]), decimals=10
+            )
+            if "forces_eV_per_A" in results_dict:
+                atomObj.Gradient = np.round(
+                    (np.array(results_dict["forces_eV_per_A"][idx]) * -1) / Eh_to_eV,
+                    decimals=10,
+                )
+            if "MLIP_atomic_energies_eV" in results_dict:
+                atomObj.AtomicMLIPEnergy = np.round(
+                    results_dict["MLIP_atomic_energies_eV"][idx] / Eh_to_eV, decimals=10
+                )
+    return molObjs
 
 
 _MLIP_ENV_DROP = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "MPLBACKEND")
@@ -1898,10 +1925,143 @@ calculator = SevenNetCalculator(inp['model'], device=inp['device'])
             self, fmax, max_steps, sevennet_model, optimise_geometry
         )
         payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
-        print(_MLIP_WORKER)
         results_dict = _MLIPHelper_RunWorker(
             "SevenNet", sevennet_env_path, _MLIP_WORKER, payload
         )
+        self = _MLIPHelper_UpdateMolObjs(self, results_dict)
+
+    def OptimiseGeometry_UMA_bin(
+        self,
+        uma_env_path: str,
+        uma_model_path: str | None = None,
+        uma_model: str = "uma-s-1p2p1",
+        cpu_or_gpu: str = "cpu",
+        optimise_geometry: bool = True,
+        fmax: float = 0.05,  # eV/Å
+        max_steps: int = 300,
+    ):
+        _MLIP_WORKER = (
+            _MLIP_WORKER_HEAD
+            + """from fairchem.core import FAIRChemCalculator, pretrained_mlip
+if inp['model_is_file']:
+    # Local checkpoint. Loaded without isolated-atom reference energies, which
+    # fairchem only uses for single-atom systems.
+    from fairchem.core.units.mlip_unit import load_predict_unit
+    predictor = load_predict_unit(inp['model'], device=inp['device'])
+else:
+    predictor = pretrained_mlip.get_predict_unit(inp['model'], device=inp['device'])
+calculator = FAIRChemCalculator(predictor, task_name='omol')
+"""
+            + _MLIPHelper_WORKER_TAIL(self)
+        )
+        model = Path(uma_model_path).expanduser() / uma_model
+        payload = _MLIPHelper_BuildPayload(
+            self, fmax, max_steps, uma_model, optimise_geometry
+        )
+        if uma_model_path is not None:
+            model = Path(uma_model_path).expanduser() / uma_model
+            if not model.is_file() and model.suffix != ".pt":
+                model = model.with_name(model.name + ".pt")
+            if not model.is_file():
+                raise FileNotFoundError(f"UMA checkpoint not found: {model}")
+            payload.update(model=str(model), model_is_file=True)
+        else:
+            payload.update(model=uma_model, model_is_file=False)
+        payload.update(device=_MLIPHelper_Device(cpu_or_gpu))
+        results_dict = _MLIPHelper_RunWorker("UMA", uma_env_path, _MLIP_WORKER, payload)
+        self = _MLIPHelper_UpdateMolObjs(self, results_dict)
+
+    def OptimiseGeometry_OrbMol_bin(
+        self,
+        orbmol_env_path: str,
+        orbmol_model_path: str,
+        orbmol_model: str = "orb-v3-conservative-omol-20250820.ckpt",
+        cpu_or_gpu: str = "cpu",
+        optimise_geometry: bool = True,
+        fmax: float = 0.05,  # eV/Å
+        max_steps: int = 300,
+    ):
+        _MLIP_WORKER = (
+            _MLIP_WORKER_HEAD + """from orb_models.forcefield import pretrained
+from orb_models.forcefield.calculator import ORBCalculator
+model = pretrained.orb_v3_conservative_omol(
+    weights_path=inp['model'], device=inp['device'],
+    precision='float32-highest', compile=False,
+)
+calculator = ORBCalculator(model, device=inp['device'], conservative=True)
+""" + _MLIPHelper_WORKER_TAIL(self)
+        )
+        model = Path(orbmol_model_path).expanduser() / orbmol_model
+        if not model.is_file():
+            raise FileNotFoundError(f"OrbMol checkpoint not found: {model}")
+        if model.suffix == ".safetensors":
+            raise ValueError(
+                "Convert the safetensors weights to a PyTorch .ckpt first."
+            )
+        payload = _MLIPHelper_BuildPayload(
+            self, fmax, max_steps, orbmol_model, optimise_geometry
+        )
+        payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
+        results_dict = _MLIPHelper_RunWorker(
+            "OrbMol", orbmol_env_path, _MLIP_WORKER, payload
+        )
+        self = _MLIPHelper_UpdateMolObjs(self, results_dict)
+
+    def OptimiseGeometry_PET_bin(
+        self,
+        pet_env_path: str,
+        pet_model_path: str,
+        pet_model: str = "pet-omol-s-v1.0.0.ckpt",
+        cpu_or_gpu: str = "cpu",
+        optimise_geometry: bool = True,
+        fmax: float = 0.05,  # eV/Å
+        max_steps: int = 300,
+    ):
+        _MLIP_WORKER = _MLIP_WORKER_HEAD + """from upet.ase import UPETCalculator
+calculator = UPETCalculator(
+    checkpoint_path=inp['model'],
+    device=inp['device'],
+)
+""" + _MLIPHelper_WORKER_TAIL(self)
+        model = Path(pet_model_path).expanduser() / pet_model
+        if not model.is_file():
+            raise FileNotFoundError(f"PET checkpoint not found: {model}")
+        payload = _MLIPHelper_BuildPayload(
+            self, fmax, max_steps, pet_model, optimise_geometry
+        )
+        payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
+        results_dict = _MLIPHelper_RunWorker("PET", pet_env_path, _MLIP_WORKER, payload)
+        self = _MLIPHelper_UpdateMolObjs(self, results_dict)
+
+    def OptimiseGeometry_MACE_bin(
+        self,
+        mace_env_path: str,
+        mace_model_path: str,
+        mace_model: str = "mace-omol-0-extra-large-4M.model",
+        cpu_or_gpu: str = "cpu",
+        optimise_geometry: bool = True,
+        fmax: float = 0.05,  # eV/Å
+        max_steps: int = 300,
+    ):
+        _MLIP_WORKER = (
+            _MLIP_WORKER_HEAD + """from mace.calculators import MACECalculator
+calculator = MACECalculator(
+    model_paths=inp['model'],
+    device=inp['device'],
+)
+""" + _MLIPHelper_WORKER_TAIL(self)
+        )
+        model = Path(mace_model_path).expanduser() / mace_model
+        if not model.is_file():
+            raise FileNotFoundError(f"MACE checkpoint not found: {model}")
+        payload = _MLIPHelper_BuildPayload(
+            self, fmax, max_steps, mace_model, optimise_geometry
+        )
+        payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
+        results_dict = _MLIPHelper_RunWorker(
+            "MACE", mace_env_path, _MLIP_WORKER, payload
+        )
+        self = _MLIPHelper_UpdateMolObjs(self, results_dict)
 
     def SolvateAndOptimiseMetalCentre(
         self,

@@ -7701,7 +7701,7 @@ $end"""
     ):
         model = Path(mace_model_path).expanduser() / mace_model
         if not model.is_file():
-            raise FileNotFoundError(f"PET checkpoint not found: {model}")
+            raise FileNotFoundError(f"MACE checkpoint not found: {model}")
         payload = _MLIPHelper_BuildPayload(self, fmax, max_steps, mace_model, optimise_geometry)
         payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
         results_dict = _MLIPHelper_RunWorker(
