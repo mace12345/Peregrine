@@ -1216,6 +1216,7 @@ class Atom:
         self.SOAPDescriptor = SOAPDescriptor
         self.pKa = None
         self.pKb = None
+        self.AtomicMLIPEnergy = None
         if GetAtomAttributes == True:
             self.Update()
 
