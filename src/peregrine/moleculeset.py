@@ -1910,21 +1910,25 @@ class MoleculeSet:
         sevennet_env_path: str,
         sevennet_model_path: str,
         sevennet_model: str = "checkpoint_7net_nano_4.5.pth",
+        sevennet_modal: str | bool = False,
         cpu_or_gpu: str = "cpu",
         optimise_geometry: bool = True,
         fmax: float = 0.05,  # eV/Å
         max_steps: int = 300,
     ):
         _MLIP_WORKER = (
-            _MLIP_WORKER_HEAD + """from sevenn.calculator import SevenNetCalculator
-calculator = SevenNetCalculator(inp['model'], device=inp['device'])
+            _MLIP_WORKER_HEAD + f"""from sevenn.calculator import SevenNetCalculator
+calculator = SevenNetCalculator(inp['model'], device=inp['device'], modal={sevennet_modal!r})
 """ + _MLIPHelper_WORKER_TAIL(self)
         )
         model = Path(sevennet_model_path).expanduser() / sevennet_model
         payload = _MLIPHelper_BuildPayload(
             self, fmax, max_steps, sevennet_model, optimise_geometry
         )
-        payload.update(model=str(model), device=_MLIPHelper_Device(cpu_or_gpu))
+        payload.update(
+            model=str(model),
+            device=_MLIPHelper_Device(cpu_or_gpu),
+        )
         results_dict = _MLIPHelper_RunWorker(
             "SevenNet", sevennet_env_path, _MLIP_WORKER, payload
         )
