@@ -344,7 +344,7 @@ end = time.time()
     'forces_eV_per_A': forces.tolist(),
     'mlip_model': inp['mlip_model'], # 40
     'maximum_ram_used_mb': int(get_max_rss_mb()),
-    'time_taken_s': round(end - start, 1),
+    'time_taken_s': round(end - start, 5),
 }
 try:
     result['MLIP_atomic_energies_eV'] = atoms.get_potential_energies().tolist()
